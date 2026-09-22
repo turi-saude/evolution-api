@@ -1,0 +1,103 @@
+name: Build & push to Artifact Registry
+
+# Fork-only CI: build the patched Evolution image with the upstream Dockerfile
+# (unmodified) and push it to Google Artifact Registry. Triggered when a
+# "*-turi*" tag is created (e.g. 2.3.7-turi1) so each shipped image maps 1:1 to
+# an immutable, reviewable tag/commit. The patch itself (removal of two PHI
+# console.log dumps) lives in the tagged source; this workflow only builds it.
+#
+# Required repo configuration (Settings -> Secrets and variables -> Actions):
+#   Variables:
+#     WIF_PROVIDER  full resource name of the Workload Identity provider
+#     DEPLOY_SA     deployer service account email (roles/artifactregistry.writer)
+#     AR_REGION     Artifact Registry region   (optional, default southamerica-east1)
+#     AR_PROJECT    GCP project for the AR repo (optional, default turi-health-tech)
+#     AR_REPO       Artifact Registry repo name (optional, default evolution)
+# The WIF provider must trust this repository (turi-saude/evolution-api). If WIF
+# is not wired for this repo, swap the auth step for credentials_json + an SA key
+# secret. See infra/docker/evolution notes in the turi-monorepo.
+
+on:
+  push:
+    tags:
+      - "*-turi*"
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  build-push:
+    name: Build & push (${{ github.ref_name }})
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout tagged source
+        uses: actions/checkout@v4
+
+      - name: Verify PHI console.log dumps are absent from source
+        # Refuse to build an unpatched tag: the whole point of this fork is that
+        # these two raw console.log calls (message-object dump + CACHE dump) are
+        # gone. They bypass LOG_LEVEL and leak WhatsApp message content (LGPD).
+        run: |
+          f=src/api/integrations/channel/whatsapp/whatsapp.baileys.service.ts
+          if grep -nE "console\.log\(messageRaw\)|console\.log\('CACHE:'" "$f"; then
+            echo "::error file=$f::Unpatched debug console.log present — refusing to build a tag that would leak PHI"
+            exit 1
+          fi
+          echo "OK: PHI console.log dumps absent from $f"
+
+      - name: Resolve Artifact Registry image ref
+        id: ref
+        run: |
+          region="${{ vars.AR_REGION || 'southamerica-east1' }}"
+          project="${{ vars.AR_PROJECT || 'turi-health-tech' }}"
+          repo="${{ vars.AR_REPO || 'evolution' }}"
+          host="${region}-docker.pkg.dev"
+          image="${host}/${project}/${repo}/evolution-api"
+          echo "host=${host}" >> "$GITHUB_OUTPUT"
+          echo "image=${image}" >> "$GITHUB_OUTPUT"
+          echo "Image: ${image}:${{ github.ref_name }}"
+
+      - name: Authenticate to Google Cloud (WIF)
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.WIF_PROVIDER }}
+          service_account: ${{ vars.DEPLOY_SA }}
+          token_format: access_token
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Configure Docker for Artifact Registry
+        run: gcloud auth configure-docker "${{ steps.ref.outputs.host }}" --quiet
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push (upstream Dockerfile, unmodified)
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          tags: ${{ steps.ref.outputs.image }}:${{ github.ref_name }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Summarize image + digest pin
+        run: |
+          {
+            echo "### Evolution patched image published"
+            echo ""
+            echo "- **Tag ref:** \`${{ steps.ref.outputs.image }}:${{ github.ref_name }}\`"
+            echo "- **Digest:** \`${{ steps.build.outputs.digest }}\`"
+            echo ""
+            echo "Pin this immutable digest in Terraform (\`var.evolution_image\`):"
+            echo ""
+            echo '```'
+            echo "${{ steps.ref.outputs.image }}@${{ steps.build.outputs.digest }}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
